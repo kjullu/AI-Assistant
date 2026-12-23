@@ -2687,3 +2687,93 @@ test('calculator rejects commas instead of returning a wrong result', () => {
   assert.throws(() => runtime.context.runCalculatorTool({ expression: '1,000 * 2' }), /Commas/);
   assert.match(runtime.context.runCalculatorTool({ expression: '1000 * 2.5' }), /= 2500$/);
 });
+
+function readOnce(runtime, args, envelope) {
+  let config;
+  let result;
+  runtime.context.Pebble.subscribeToSource = value => { config = value; return { unsubscribe() {} }; };
+  runtime.context.runPluginReadTool(args, runtime.context.requestGeneration, (content, error) => { result = { content, error }; });
+  if (config && envelope) config.onData(envelope);
+  return { ...result, config };
+}
+
+test('plugin read returns only the requested properties when the host sends more', () => {
+  const runtime = pluginRuntime({ EnablePluginNotifications: '1' });
+  const envelope = { pluginUuid: 'bbbb-builtin', instances: [{ instanceId: '1', properties: {
+    app: { shortText: { text: 'Messages' } }, body: { longText: { text: 'secret text' } }
+  } }] };
+  const args = { category: 'notifications', item: 'notification' };
+  const only = readOnce(runtime, { ...args, properties: ['app'] }, envelope);
+  assert.match(only.content, /app=Messages/);
+  assert.doesNotMatch(only.content, /secret text/);
+  const wrong = readOnce(runtime, { ...args, properties: ['package'] }, envelope);
+  assert.match(wrong.content, /Available: app, body/);
+  assert.doesNotMatch(wrong.content, /secret text|Messages/);
+  assert.match(readOnce(runtime, args, envelope).content, /body=secret text/);
+});
+
+test('plugin read can choose between plugins that serve the same source', () => {
+  const source = { category: 'tasks', items: ['task'] };
+  const plugins = [{ uuid: 'TODO-ist', name: 'Todoist', sources: [source] }, { uuid: 'tick-tick', name: 'TickTick', sources: [source] },
+    { uuid: 'other', name: 'Other', sources: [] }];
+  const runtime = pluginRuntime({}, { enumeratePlugins: () => plugins });
+  const args = { category: 'tasks', item: 'task' };
+  const unspecified = readOnce(runtime, args, { pluginUuid: 'TODO-ist', instances: [] });
+  assert.equal(unspecified.config.plugin, undefined);
+  assert.match(unspecified.content, /Several plugins serve this.*Todoist uuid=TODO-ist, TickTick uuid=tick-tick/);
+  assert.equal(readOnce(runtime, { ...args, plugin: 'tick-tick' }, { instances: [] }).config.plugin, 'tick-tick');
+  assert.equal(readOnce(runtime, { ...args, plugin: 'todo-IST' }, { instances: [] }).config.plugin, 'TODO-ist');
+  const wrong = readOnce(runtime, { ...args, plugin: 'other' });
+  assert.equal(wrong.config, undefined);
+  assert.match(wrong.error, /No enabled plugin with uuid other serves tasks\/task/);
+  runtime.storage.set('DisabledPlugins', '["tick-tick"]');
+  const disabled = readOnce(runtime, { ...args, plugin: 'tick-tick' });
+  assert.equal(disabled.config, undefined);
+  assert.match(disabled.error, /turned off/);
+});
+
+test('long action schemas keep every argument name and are never cut mid-way', () => {
+  const properties = {};
+  for (let i = 0; i < 8; i++) properties['field' + i] = { type: 'string', description: 'd'.repeat(100) };
+  properties.title = { type: 'string', description: 'The task title.' };
+  const medium = { type: 'object', properties, required: ['title', 'field7'] };
+  const huge = { type: 'object', properties: { choice: { type: 'string', enum: Array.from({ length: 200 }, (_, i) => 'option' + i) } }, required: ['choice'] };
+  const plugin = { uuid: 'big', name: 'Big', sources: [], actions: [{ name: 'add', parameters: medium }, { name: 'pick', parameters: huge }] };
+  const runtime = pluginRuntime({ EnablePluginActions: '1' }, { enumeratePlugins: () => [plugin, HUE_PLUGIN] });
+  const listed = runTool(runtime, 'plugins_list', {}).content;
+  const slim = JSON.parse(listed.match(/action add params=(.*)/)[1]);
+  assert.deepEqual(Object.keys(slim.properties), Object.keys(properties));
+  assert.deepEqual(slim.required, ['title', 'field7']);
+  assert.match(listed, /action pick params=\(too long to list; call plugins_list with this plugin uuid/);
+  const detail = runTool(runtime, 'plugins_list', { plugin: 'BIG' }).content;
+  assert.deepEqual(JSON.parse(detail.match(/action pick params=(.*)/)[1]), huge);
+  assert.deepEqual(JSON.parse(detail.match(/action add params=(.*)/)[1]), medium);
+  assert.doesNotMatch(detail, /Hue/);
+  assert.match(runTool(runtime, 'plugins_list', { plugin: 'nope' }).content, /No enabled plugin has uuid nope/);
+});
+
+test('requested hourly series reach tomorrow, start at the current hour, and mark each day', () => {
+  const runtime = pluginRuntime();
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  const start = midnight.getTime() / 1000;
+  const envelope = (count, from = start) => ({ instances: [{ instanceId: '1', properties: {
+    hourly: { series: { start: from, stepSec: 3600, numericValue: { values: Array.from({ length: count }, (_, i) => i), unit: 'C' } } }
+  } }] });
+  const args = { category: 'weather', item: 'location' };
+  const values = text => text.split(' C: ')[1].split('\n')[0].replace(/\[[^\]]*\] /g, '').split(', ').map(Number);
+  const two = readOnce(runtime, { ...args, properties: ['hourly'] }, envelope(48)).content;
+  assert.deepEqual(values(two), Array.from({ length: 48 }, (_, i) => i));
+  const tomorrow = new Date((start + 86400) * 1000).toString();
+  assert.ok(two.includes('[' + tomorrow.slice(0, 10) + ' ' + tomorrow.slice(16, 21) + '] 24'));
+  const hour = Math.floor((Date.now() / 1000 - start) / 3600);
+  const short = readOnce(runtime, args, envelope(168)).content;
+  assert.equal(values(short).length, 24);
+  assert.ok([hour, hour + 1].includes(values(short)[0]));
+  assert.match(short, /144 of 168 values omitted; request this property by name for more/);
+  const week = readOnce(runtime, { ...args, properties: ['hourly'] }, envelope(168)).content;
+  assert.equal(values(week).length, 72);
+  // A past-only series keeps its newest values.
+  const past = readOnce(runtime, { ...args, properties: ['hourly'] }, envelope(100, start - 200 * 3600)).content;
+  assert.deepEqual([values(past)[0], values(past).at(-1)], [28, 99]);
+});

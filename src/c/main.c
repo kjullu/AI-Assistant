@@ -119,6 +119,7 @@ static int16_t s_touch_last_y;
 // Choice/menu screen state
 #define MAX_CHOICE_OPTIONS 8
 #define MAX_CHOICE_TEXT 256
+#define CHOICE_MORE_HEIGHT 20
 static bool s_show_choice;
 static char s_choice_question[MAX_CHOICE_TEXT];
 static char s_choice_options[MAX_CHOICE_OPTIONS][MAX_CHOICE_TEXT];
@@ -976,6 +977,36 @@ static int16_t choice_header_height(int16_t width) {
   return PADDING + choice_question_height(width) + (PADDING * 2) + DIVIDER_GAP;
 }
 
+// Scroll offset where the first option is fully visible below the question.
+// Zero when both fit on screen, so the question can stay pinned.
+static int16_t choice_options_offset(GRect bounds) {
+  if (s_choice_option_count == 0) {
+    return 0;
+  }
+  int16_t option_h = choice_option_height(s_choice_options[0], fonts_get_system_font(FONT_KEY_GOTHIC_18),
+                                          bounds.size.w);
+  int16_t offset = bounds.size.h - choice_header_height(bounds.size.w) - option_h;
+  return offset < 0 ? offset : 0;
+}
+
+// A long question scrolls with the options. Nothing can be picked until all of it has been shown.
+static bool choice_question_unread(GRect bounds) {
+  return s_choice_selection == 0 && s_choice_scroll_offset > choice_options_offset(bounds);
+}
+
+static void scroll_choice_question(GRect bounds, bool down) {
+  int16_t end = choice_options_offset(bounds);
+  // Keep a line of overlap between pages.
+  int16_t page = bounds.size.h - CHOICE_MORE_HEIGHT - 24;
+  s_choice_scroll_offset += down ? -page : page;
+  if (s_choice_scroll_offset < end) {
+    s_choice_scroll_offset = end;
+  }
+  if (s_choice_scroll_offset > 0) {
+    s_choice_scroll_offset = 0;
+  }
+}
+
 static int16_t layout_choice_text(GContext *ctx, GRect bounds, bool draw) {
   GFont question_font = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
   GFont option_font = fonts_get_system_font(FONT_KEY_GOTHIC_18);
@@ -984,10 +1015,12 @@ static int16_t layout_choice_text(GContext *ctx, GRect bounds, bool draw) {
   int16_t question_h = choice_question_height(width);
   int16_t header_h = choice_header_height(width);
   int16_t y = header_h + s_choice_scroll_offset;
+  bool unread = choice_question_unread(bounds);
+  int16_t header_y = choice_options_offset(bounds) < 0 ? s_choice_scroll_offset : 0;
 
   // Options
   for (int i = 0; i < s_choice_option_count; i++) {
-    bool selected = (i == s_choice_selection);
+    bool selected = (i == s_choice_selection) && !unread;
     int16_t opt_h = choice_option_height(s_choice_options[i], option_font, width);
 
     if (draw) {
@@ -1012,29 +1045,40 @@ static int16_t layout_choice_text(GContext *ctx, GRect bounds, bool draw) {
   }
   y += 20 + PADDING * 2;
 
-  // Question header, drawn last so scrolled options pass underneath it.
+  // Question header, drawn last so scrolled options pass underneath it when it is pinned.
   if (draw) {
     graphics_context_set_fill_color(ctx, GColorWhite);
-    graphics_fill_rect(ctx, GRect(0, 0, width, header_h), 0, GCornerNone);
+    graphics_fill_rect(ctx, GRect(0, header_y, width, header_h), 0, GCornerNone);
     graphics_context_set_fill_color(ctx, ACCENT_AI);
-    graphics_fill_rect(ctx, GRect(0, PADDING, width, question_h + PADDING * 2), 0, GCornerNone);
+    graphics_fill_rect(ctx, GRect(0, header_y + PADDING, width, question_h + PADDING * 2), 0, GCornerNone);
     graphics_context_set_text_color(ctx, GColorWhite);
     graphics_draw_text(ctx, choice_question_text(), question_font,
-                       GRect(PADDING, PADDING * 2, width - (PADDING * 2), question_h + PADDING),
+                       GRect(PADDING, header_y + PADDING * 2, width - (PADDING * 2), question_h + PADDING),
                        GTextOverflowModeWordWrap, GTextAlignmentLeft, NULL);
-    draw_divider(ctx, PADDING, PADDING + question_h + PADDING * 2, width - (PADDING * 2), COLOR_DIM, true);
+    draw_divider(ctx, PADDING, header_y + PADDING + question_h + PADDING * 2, width - (PADDING * 2), COLOR_DIM, true);
+  }
+
+  if (draw && unread) {
+    int16_t more_y = bounds.size.h - CHOICE_MORE_HEIGHT;
+    graphics_context_set_fill_color(ctx, GColorWhite);
+    graphics_fill_rect(ctx, GRect(0, more_y, width, CHOICE_MORE_HEIGHT), 0, GCornerNone);
+    graphics_context_set_text_color(ctx, GColorBlack);
+    graphics_draw_text(ctx, "DOWN to read more", hint_font,
+                       GRect(PADDING, more_y, width - (PADDING * 2), CHOICE_MORE_HEIGHT),
+                       GTextOverflowModeTrailingEllipsis, GTextAlignmentCenter, NULL);
   }
 
   return y;
 }
 
 static void scroll_choice_selection_into_view(void) {
+  GRect bounds = layer_get_bounds(s_choice_layer);
+  int16_t options_offset = choice_options_offset(bounds);
   if (s_choice_selection == 0) {
-    s_choice_scroll_offset = 0;
+    s_choice_scroll_offset = options_offset;
     return;
   }
 
-  GRect bounds = layer_get_bounds(s_choice_layer);
   GFont option_font = fonts_get_system_font(FONT_KEY_GOTHIC_18);
   int16_t width = bounds.size.w;
   int16_t header_h = choice_header_height(width);
@@ -1049,10 +1093,12 @@ static void scroll_choice_selection_into_view(void) {
     }
   }
 
-  int16_t visible_top = -s_choice_scroll_offset + header_h + SETTINGS_SCROLL_MARGIN;
+  // A pinned question covers the top of the screen; a long one has scrolled away.
+  int16_t pinned_h = options_offset < 0 ? 0 : header_h;
+  int16_t visible_top = -s_choice_scroll_offset + pinned_h + SETTINGS_SCROLL_MARGIN;
   int16_t visible_bottom = -s_choice_scroll_offset + bounds.size.h - SETTINGS_SCROLL_MARGIN;
   if (row_top < visible_top) {
-    s_choice_scroll_offset = header_h + SETTINGS_SCROLL_MARGIN - row_top;
+    s_choice_scroll_offset = pinned_h + SETTINGS_SCROLL_MARGIN - row_top;
   } else if (row_bottom > visible_bottom) {
     s_choice_scroll_offset = bounds.size.h - SETTINGS_SCROLL_MARGIN - row_bottom;
   }
@@ -2519,6 +2565,11 @@ static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
   }
 
   if (s_show_choice) {
+    if (choice_question_unread(layer_get_bounds(s_choice_layer))) {
+      scroll_choice_question(layer_get_bounds(s_choice_layer), true);
+      layer_mark_dirty(s_choice_layer);
+      return;
+    }
     if (s_choice_selection >= 0 && s_choice_selection < s_choice_option_count) {
       if (strcmp(s_choice_options[s_choice_selection], "Say your own") == 0) {
         start_voice_input(true);
@@ -2632,8 +2683,13 @@ static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
   }
 
   if (s_show_choice) {
-    s_choice_selection = (s_choice_selection + s_choice_option_count - 1) % s_choice_option_count;
-    scroll_choice_selection_into_view();
+    GRect bounds = layer_get_bounds(s_choice_layer);
+    if (s_choice_selection == 0 && choice_options_offset(bounds) < 0) {
+      scroll_choice_question(bounds, false);
+    } else {
+      s_choice_selection = (s_choice_selection + s_choice_option_count - 1) % s_choice_option_count;
+      scroll_choice_selection_into_view();
+    }
     layer_mark_dirty(s_choice_layer);
     return;
   }
@@ -2662,8 +2718,13 @@ static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
   }
 
   if (s_show_choice) {
-    s_choice_selection = (s_choice_selection + 1) % s_choice_option_count;
-    scroll_choice_selection_into_view();
+    GRect bounds = layer_get_bounds(s_choice_layer);
+    if (choice_question_unread(bounds)) {
+      scroll_choice_question(bounds, true);
+    } else {
+      s_choice_selection = (s_choice_selection + 1) % s_choice_option_count;
+      scroll_choice_selection_into_view();
+    }
     layer_mark_dirty(s_choice_layer);
     return;
   }

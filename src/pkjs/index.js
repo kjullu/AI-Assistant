@@ -1452,11 +1452,14 @@ function buildToolDefinitions() {
     tools.push(functionTool('plugin_permission', 'Check a Pebble permission without requesting or granting access. Use after a permission error.', {
       permission: { type: 'string', description: 'Permission name, such as Calendar, ReadApps, Location, or Internet/openrouter.ai.' }
     }, ['permission']));
-    tools.push(functionTool('plugins_list', 'List installed Pebble plugins with their data sources and actions.', {}, []));
+    tools.push(functionTool('plugins_list', 'List installed Pebble plugins with their data sources and actions.', {
+      plugin: { type: 'string', description: 'Optional plugin UUID, to list only that plugin with its full action schemas.' }
+    }, []));
     tools.push(functionTool('plugin_read', 'Read current data from a Pebble plugin source.', {
       category: { type: 'string', description: 'Source category, for example weather.' },
       item: { type: 'string', description: 'Source item, for example location.' },
-      properties: { type: 'array', items: { type: 'string' }, description: 'Optional property names to read.' },
+      properties: { type: 'array', items: { type: 'string' }, description: 'Property names to read; only these are returned. Omit for all. Name an hourly series here to get up to 72 values instead of 24.' },
+      plugin: { type: 'string', description: 'Plugin UUID from plugins_list. Set it when several plugins serve the same source, such as two task apps.' },
       limit: { type: 'integer', minimum: 1, maximum: MAX_PLUGIN_REQUEST_LIMIT, description: 'Maximum entries to read. Choose the smallest count that answers the question. Omit to use the default. For larger reads, request only the properties you need.' }
     }, ['category', 'item']));
     if (pluginActionsAvailable()) {
@@ -3166,6 +3169,8 @@ var PLUGIN_ACTION_TIMEOUT_MS = 20000;
 var DEFAULT_PLUGIN_INSTANCES = 12;
 var MAX_PLUGIN_REQUEST_LIMIT = 200;
 var MAX_PLUGIN_SERIES_VALUES = 24;
+var MAX_REQUESTED_SERIES_VALUES = 72; // For series the model asks for by name.
+var MAX_PLUGIN_SCHEMA_CHARS = 1000;
 var MAX_PLUGIN_RESULT_CHARS = 3500;
 var MAX_CONFIRM_BYTES = 230; // The watch question buffer is 256 bytes.
 var pluginConfirmCounter = 0;
@@ -3314,7 +3319,44 @@ function pluginSourceText(source) {
     (properties.length ? ' [' + properties.join(', ') + ']' : '');
 }
 
-function formatPluginList(plugins) {
+// Drops descriptions and other notes from a JSON schema, keeping every argument name, type and rule.
+function slimSchema(schema) {
+  if (Array.isArray(schema)) {
+    return schema.map(slimSchema);
+  }
+  if (!schema || typeof schema !== 'object') {
+    return schema;
+  }
+  var slim = {};
+  Object.keys(schema).forEach(function(key) {
+    if (['description', 'title', 'examples', '$schema', '$comment'].indexOf(key) !== -1) {
+      return;
+    }
+    if (['properties', 'patternProperties', '$defs', 'definitions'].indexOf(key) !== -1 && schema[key] && typeof schema[key] === 'object') {
+      // The keys in here are argument names, so one called "title" must stay.
+      slim[key] = {};
+      Object.keys(schema[key]).forEach(function(name) { slim[key][name] = slimSchema(schema[key][name]); });
+      return;
+    }
+    slim[key] = ['enum', 'const', 'default', 'required'].indexOf(key) !== -1 ? schema[key] : slimSchema(schema[key]);
+  });
+  return slim;
+}
+
+// Never cut a schema mid-way: the model would miss required arguments without knowing it.
+function pluginSchemaText(parameters, full) {
+  var text = JSON.stringify(parameters);
+  if (full || text.length <= 400) {
+    return text;
+  }
+  text = JSON.stringify(slimSchema(parameters));
+  if (text.length <= MAX_PLUGIN_SCHEMA_CHARS) {
+    return text;
+  }
+  return '(too long to list; call plugins_list with this plugin uuid before using this action)';
+}
+
+function formatPluginList(plugins, wantedUuid) {
   if (plugins.length === 0) {
     return 'No Pebble plugins are available. ' + PLUGIN_UNAVAILABLE_TEXT;
   }
@@ -3322,6 +3364,12 @@ function formatPluginList(plugins) {
   plugins = enabledPlugins(plugins);
   if (plugins.length === 0) {
     return 'All installed Pebble plugins are turned off in phone settings.';
+  }
+  if (wantedUuid) {
+    plugins = plugins.filter(function(plugin) { return String(plugin.uuid || '').toLowerCase() === wantedUuid; });
+    if (plugins.length === 0) {
+      return 'No enabled plugin has uuid ' + clip(wantedUuid, 60) + '. Call plugins_list without a plugin to see them all.';
+    }
   }
   var showActions = pluginActionsAvailable();
   var lines = [];
@@ -3338,16 +3386,21 @@ function formatPluginList(plugins) {
     for (var k = 0; k < actions.length; k++) {
       var action = actions[k] || {};
       lines.push('  action ' + action.name + (action.description ? ': ' + clip(String(action.description), 120) : '') +
-        (action.parameters ? ' params=' + clip(JSON.stringify(action.parameters), 400) : ''));
+        (action.parameters ? ' params=' + pluginSchemaText(action.parameters, !!wantedUuid) : ''));
     }
   }
-  if (hidden) {
+  if (hidden && !wantedUuid) {
     lines.push(hidden + ' more plugin(s) are turned off by the user and cannot be used.');
   }
-  return clip(lines.join('\n'), MAX_PLUGIN_RESULT_CHARS * 2);
+  var result = lines.join('\n');
+  var maxChars = MAX_PLUGIN_RESULT_CHARS * 2;
+  if (result.length <= maxChars) return result;
+  var notice = '\n(List truncated. ' + (wantedUuid ? 'Some actions are missing or incomplete; do not guess their arguments.)' :
+    'Call plugins_list with a plugin uuid for one plugin in full.)');
+  return clip(result, maxChars - notice.length) + notice;
 }
 
-function runPluginsListTool(generation, callback) {
+function runPluginsListTool(args, generation, callback) {
   if (!pluginsAvailable()) {
     callback(null, 'Pebble plugins disabled.');
     return;
@@ -3361,7 +3414,7 @@ function runPluginsListTool(generation, callback) {
     if (error) {
       callback(null, error);
     } else {
-      callback(formatPluginList(plugins), null);
+      callback(formatPluginList(plugins, String((args && args.plugin) || '').trim().toLowerCase()), null);
     }
   });
 }
@@ -3379,31 +3432,53 @@ function pluginShapeText(shape, value) {
   return String(value);
 }
 
-function pluginSeriesText(series) {
+function pluginSeriesText(series, maxValues) {
   var shapes = ['longText', 'shortText', 'numericValue', 'timestamp', 'boolean'];
   for (var i = 0; i < shapes.length; i++) {
     var data = series[shapes[i]];
     if (!data || !Array.isArray(data.values)) {
       continue;
     }
-    var values = data.values.slice(0, MAX_PLUGIN_SERIES_VALUES).map(function(value) {
+    var start = Number(series.start) || 0;
+    var step = Number(series.stepSec) || 0;
+    var first = 0;
+    if (start && step > 0 && data.values.length > maxValues) {
+      // Forecasts start at midnight, so begin at the current value. A past-only series keeps its newest values.
+      var current = Math.floor((Date.now() / 1000 - start) / step);
+      first = Math.max(0, Math.min(current, data.values.length - maxValues));
+    }
+    var shown = data.values.slice(first, first + maxValues);
+    var previousDay = null;
+    var values = shown.map(function(value, index) {
       var text = pluginShapeText(shapes[i], value);
-      return text === null ? '-' : text;
+      text = text === null ? '-' : text;
+      if (!start || !(step > 0) || step >= 86400) {
+        return text;
+      }
+      // Mark each new day, so the model does not have to count values to find tomorrow.
+      var when = new Date((start + (first + index) * step) * 1000).toString();
+      var day = when.slice(0, 15);
+      var marker = previousDay !== null && day !== previousDay ? '[' + when.slice(0, 10) + ' ' + when.slice(16, 21) + '] ' : '';
+      previousDay = day;
+      return marker + text;
     });
     var unit = shapes[i] === 'numericValue' && data.unit ? ' ' + data.unit : '';
-    var axis = series.start ? ' from ' + new Date(series.start * 1000).toString() +
-      (series.stepSec ? ' every ' + series.stepSec + 's' : '') : '';
-    return 'series' + axis + unit + ': ' + values.join(', ');
+    var axis = start ? ' from ' + new Date((start + first * step) * 1000).toString() +
+      (step ? ' every ' + step + 's' : '') : '';
+    var omitted = data.values.length - shown.length;
+    return 'series' + axis + (omitted ? ' (' + omitted + ' of ' + data.values.length + ' values omitted' +
+      (maxValues < MAX_REQUESTED_SERIES_VALUES ? '; request this property by name for more' : '') + ')' : '') +
+      unit + ': ' + values.join(', ');
   }
   return null;
 }
 
-function pluginPropertyText(property) {
+function pluginPropertyText(property, maxSeriesValues) {
   if (!property || typeof property !== 'object') {
     return null;
   }
   if (property.series) {
-    return pluginSeriesText(property.series);
+    return pluginSeriesText(property.series, maxSeriesValues);
   }
   if (property.longText && property.longText.text) {
     return property.longText.text;
@@ -3423,24 +3498,38 @@ function pluginPropertyText(property) {
   return null;
 }
 
-function formatPluginEnvelope(category, item, envelope, limit) {
+function formatPluginEnvelope(category, item, envelope, limit, requested, note) {
   var instances = envelope && Array.isArray(envelope.instances) ? envelope.instances : [];
   var lines = ['Plugin data for ' + category + '/' + item + (envelope && envelope.pluginUuid ? ' from plugin ' + envelope.pluginUuid : '') + ':'];
+  if (note) {
+    lines.push(note);
+  }
   if (instances.length === 0) {
     lines.push('No entries.');
   }
+  var unrequested = [];
+  var anyShown = false;
   for (var i = 0; i < instances.length && i < limit; i++) {
     if (!instances[i]) continue;
     var properties = instances[i].properties || {};
     var parts = [];
     var names = Object.keys(properties);
     for (var j = 0; j < names.length; j++) {
-      var text = pluginPropertyText(properties[names[j]]);
+      // Pebble treats the requested properties as a hint, so drop anything the model did not ask for.
+      if (requested && requested.indexOf(names[j]) === -1) {
+        if (unrequested.indexOf(names[j]) === -1) unrequested.push(names[j]);
+        continue;
+      }
+      var text = pluginPropertyText(properties[names[j]], requested ? MAX_REQUESTED_SERIES_VALUES : MAX_PLUGIN_SERIES_VALUES);
       if (text !== null) {
-        parts.push(names[j] + '=' + clip(String(text), 400));
+        parts.push(names[j] + '=' + clip(String(text), requested && properties[names[j]].series ? 1500 : 400));
+        anyShown = true;
       }
     }
     lines.push('- [' + instances[i].instanceId + '] ' + (parts.length ? parts.join('; ') : 'no readable properties'));
+  }
+  if (!anyShown && unrequested.length) {
+    lines.push('None of the requested properties were returned. Available: ' + clip(unrequested.join(', '), 400));
   }
   if (instances.length > limit) {
     lines.push('(' + (instances.length - limit) + ' more entries omitted)');
@@ -3526,6 +3615,13 @@ function runPluginReadTool(args, generation, callback) {
     callback(null, 'Reading notifications is turned off in phone settings.');
     return;
   }
+  var wantedPlugin = String(args.plugin || '').trim().toLowerCase();
+  if (wantedPlugin && !pluginEnabled(wantedPlugin)) {
+    callback(null, 'That plugin is turned off in phone settings.');
+    return;
+  }
+  var requested = Array.isArray(args.properties) && args.properties.length ? args.properties.slice(0, 20).map(String) : null;
+  var providerNote = '';
   if (typeof Pebble.subscribeToSource !== 'function') {
     callback(null, PLUGIN_UNAVAILABLE_TEXT);
     return;
@@ -3586,7 +3682,7 @@ function runPluginReadTool(args, generation, callback) {
         finish(null, 'The plugin that answered is turned off in phone settings.');
         return;
       }
-      finish(formatPluginEnvelope(category, item, envelope, limit === undefined ? DEFAULT_PLUGIN_INSTANCES : limit), null);
+      finish(formatPluginEnvelope(category, item, envelope, limit === undefined ? DEFAULT_PLUGIN_INSTANCES : limit, requested, providerNote), null);
     },
     onError: function(err) {
       finish(null, pluginErrorText('Plugin read failed', err));
@@ -3595,8 +3691,8 @@ function runPluginReadTool(args, generation, callback) {
   if (limit !== undefined) {
     config.limit = limit;
   }
-  if (Array.isArray(args.properties) && args.properties.length) {
-    config.properties = args.properties.slice(0, 20).map(String);
+  if (requested) {
+    config.properties = requested;
   }
 
   timer = setTimeout(function() {
@@ -3614,8 +3710,22 @@ function runPluginReadTool(args, generation, callback) {
       finish(null, 'Every plugin serving ' + category + '/' + item + ' is turned off in phone settings.');
       return;
     }
-    if (allowed.length < servers.length) {
-      config.plugin = allowed[0].uuid;
+    if (wantedPlugin) {
+      var chosen = allowed.filter(function(plugin) { return String(plugin.uuid || '').toLowerCase() === wantedPlugin; })[0];
+      if (plugins && !chosen) {
+        finish(null, 'No enabled plugin with uuid ' + clip(wantedPlugin, 60) + ' serves ' + category + '/' + item + '. Call plugins_list.');
+        return;
+      }
+      config.plugin = chosen ? chosen.uuid : wantedPlugin;
+    } else {
+      if (allowed.length < servers.length) {
+        config.plugin = allowed[0].uuid;
+      }
+      if (allowed.length > 1) {
+        providerNote = 'Several plugins serve this. Pass plugin to choose one: ' + allowed.slice(0, 8).map(function(plugin) {
+          return clip(String(plugin.name || 'Unnamed'), 40) + ' uuid=' + plugin.uuid;
+        }).join(', ') + '.';
+      }
     }
     try {
       subscription = Pebble.subscribeToSource(config);
@@ -3801,7 +3911,7 @@ function executeNamedTool(call, generation, requestId, executionId, callback) {
       callback('Memory updated.', null);
     }
   } else if (name === 'plugins_list') {
-    runPluginsListTool(generation, callback);
+    runPluginsListTool(args, generation, callback);
   } else if (name === 'plugin_permission') {
     runPluginPermissionTool(args, generation, callback);
   } else if (name === 'plugin_read') {
